@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ClosedUnion/ClosedUnion.csproj" />
+    <Project Path="src/ClosedUnion.Generator/ClosedUnion.Generator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ClosedUnion.Tests/ClosedUnion.Tests.csproj" />
+  </Folder>
+</Solution>
