@@ -552,15 +552,9 @@ public sealed class ClosedUnionGeneratorTests
         }
     }
 
-    [TestCase("Foo", "Foo<T>", "Quz", "Baz")]
-    [TestCase("Quz", "Foo", "Quz<T>", "Baz")]
-    [TestCase("Baz", "Foo", "Quz", "Baz<T>")]
-    public void GenericRecordReportsItsIdentifierAndSkipsItsUnion(
-        string expectedIdentifier,
-        string root,
-        string branch,
-        string leaf
-    )
+    [TestCase("Foo", "Quz")]
+    [TestCase("Foo<T>", "Quz<U>")]
+    public void GenericLeafReportsItsIdentifierAndSkipsItsUnion(string root, string branch)
     {
         var source =
             $$"""
@@ -571,7 +565,7 @@ public sealed class ClosedUnionGeneratorTests
             {
                 partial record {{branch}}
                 {
-                    partial record {{leaf}};
+                    partial record Baz<V>;
                 }
             }
             """;
@@ -587,13 +581,13 @@ public sealed class ClosedUnionGeneratorTests
         {
             Assert.That(diagnostic.Id, Is.EqualTo("MCU0002"));
             Assert.That(diagnostic.Severity, Is.EqualTo(DiagnosticSeverity.Error));
-            Assert.That(identifier, Is.EqualTo(expectedIdentifier));
+            Assert.That(identifier, Is.EqualTo("Baz"));
             Assert.That(generatorResult.GeneratedSources, Is.Empty);
         }
     }
 
     [Test]
-    public void GenericPartialUnionReportsEachGenericRecordOnceAndAllowsOtherUnionsToGenerate()
+    public void GenericPartialUnionReportsEachGenericLeafOnceAndAllowsOtherUnionsToGenerate()
     {
         const string source =
             """
@@ -614,6 +608,7 @@ public sealed class ClosedUnionGeneratorTests
             partial record Foo<T>
             {
                 partial record Baz<TValue>;
+                partial record Other<TValue>;
             }
             """;
 
@@ -629,10 +624,417 @@ public sealed class ClosedUnionGeneratorTests
         using (Assert.EnterMultipleScope())
         {
             Assert.That(diagnosticIds, Is.All.EqualTo("MCU0002"));
-            Assert.That(identifiers, Is.EquivalentTo(new[] { "Foo", "Baz" }));
+            Assert.That(identifiers, Is.EquivalentTo(new[] { "Other", "Baz" }));
             Assert.That(generatorResult.GeneratedSources, Has.Length.EqualTo(1));
             Assert.That(factory, Is.Not.Null);
         }
+    }
+
+    [Test]
+    public void GenericRootAndBranchesDispatchOneLevelAtATime()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            public partial record Foo<T>
+            {
+                partial record Bar<U>
+                {
+                    partial record Baz<V>
+                    {
+                        partial record Leaf(T First, U Second, V Third);
+                    }
+                }
+            }
+
+            public static class Consumer
+            {
+                public static string Run()
+                {
+                    Foo<int> foo = FooFactory<int>.Bar<string>.Baz<char>.Leaf(1, "two", '3');
+                    string result = "";
+
+                    foo.Switch<string>(bar: branch =>
+                    {
+                        branch.Switch<char, string>("!", baz: (baz, suffix) =>
+                        {
+                            result = baz.Match(leaf: value => $"{value.First}{value.Second}{value.Third}{suffix}");
+                        });
+                    });
+
+                    return foo.Match<string, string, string>(
+                        result,
+                        bar: (bar, state) => bar.Match(
+                            baz: (Foo<int>.Bar<string>.Baz<char> value) => value.Match(state, (leaf, text) => text + leaf.First)
+                        )
+                    );
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo("1two3!1"));
+    }
+
+    [Test]
+    public void SiblingBranchesInferIndependentTypeArgumentsAndKeepTheirOwnConstraints()
+    {
+        const string source =
+            """
+            #nullable enable
+            using System;
+            using Macaron.Union;
+
+            [ClosedUnion]
+            public partial record Pair<TState, TResult>
+                where TState : notnull
+                where TResult : class?
+            {
+                partial record Left<U> where U : unmanaged, IComparable<U>
+                {
+                    partial record Item(TState Key, U Value);
+                }
+
+                partial record Right<U> where U : class, IComparable<U>
+                {
+                    partial record Item(TResult Label, U Value);
+                }
+            }
+
+            public static class Consumer
+            {
+                public static string Run()
+                {
+                    Pair<int, string?> pair = PairFactory<int, string?>.Right<string>.Item(null, "ok");
+                    string result = "";
+
+                    pair.Switch(
+                        left: (Pair<int, string?>.Left<int> left) => result = "wrong",
+                        right: (Pair<int, string?>.Right<string> right) => result = right.Match(item => item.Value)
+                    );
+
+                    return pair.Match<int, string, int, string>(
+                        42,
+                        left: (left, state) => "wrong",
+                        right: (right, state) => result + state
+                    );
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo("ok42"));
+    }
+
+    [Test]
+    public void BranchConstraintsReferToOuterAndRenamedMethodTypeParameters()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root<T> where T : class
+            {
+                partial record Branch<TResult, TState, @event>
+                    where TResult : T, new()
+                    where TState : TResult
+                    where @event : struct
+                {
+                    partial record Value(TState Data, @event Code);
+                }
+            }
+
+            public class Data {}
+
+            public static class Consumer
+            {
+                public static int Run()
+                {
+                    Root<object> root = RootFactory<object>.Branch<Data, Data, int>.Value(new Data(), 7);
+
+                    return root.Match<Data, Data, int, int>(branch => branch.Match(value => value.Code));
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo(7));
+    }
+
+    [TestCase("value.Switch<object>(branch => {})")]
+    [TestCase("value.Match<object, int>(branch => 1)")]
+    [TestCase("value.Switch<object, int>(1, (branch, state) => {})")]
+    [TestCase("value.Match<object, int, int>(1, (branch, state) => state)")]
+    public void MismatchedBranchTypeArgumentThrowsInvalidOperationException(string call)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root
+            {
+                partial record Branch<T>
+                {
+                    partial record Leaf;
+                }
+            }
+
+            public static class Consumer
+            {
+                public static void Run()
+                {
+                    Root value = RootFactory.Branch<string>.Leaf();
+
+                    {{call}};
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(
+            () => Run(output, "Consumer"),
+            Throws.TypeOf<TargetInvocationException>().With.InnerException.TypeOf<InvalidOperationException>()
+        );
+    }
+
+    [Test]
+    public void FactoriesWithDifferentAritiesCanShareAName()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Option
+            {
+                partial record None;
+            }
+
+            [ClosedUnion]
+            partial record Option<T>
+            {
+                partial record Some(T Value);
+                partial record None;
+            }
+
+            class OptionFactory<T, U> {}
+
+            public static class Consumer
+            {
+                public static int Run()
+                {
+                    Option<int> value = OptionFactory<int>.Some(23);
+
+                    return value.Match(some: item => item.Value, none: _ => 0);
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(run.GeneratedTrees, Has.Length.EqualTo(2));
+        Assert.That(Run(output, "Consumer"), Is.EqualTo(23));
+    }
+
+    [Test]
+    public void GenericFactoryConflictsWithExistingTypeOfSameArity()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Option<T>
+            {
+                partial record Some(T Value);
+            }
+
+            class OptionFactory<U> {}
+            """;
+
+        var (run, _) = Generate(source);
+
+        var diagnostic = run.Diagnostics.Single();
+
+        Assert.That(diagnostic.Id, Is.EqualTo("MCU0005"));
+        Assert.That(GetSourceTextAt(diagnostic.Location), Is.EqualTo("Option"));
+        Assert.That(run.GeneratedTrees, Is.Empty);
+    }
+
+    [Test]
+    public void GenericFactoriesWithSameNameAndArityReportBothCandidates()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Foo<T>
+            {
+                partial record Item(T Value);
+            }
+
+            [ClosedUnion(FactorySuffix = "tory")]
+            partial record FooFac<U>
+            {
+                partial record Item(U Value);
+            }
+            """;
+
+        var (run, _) = Generate(source);
+
+        var identifiers = run.Diagnostics.Select(diagnostic => GetSourceTextAt(diagnostic.Location));
+        var ids = run.Diagnostics.Select(diagnostic => diagnostic.Id);
+
+        Assert.That(ids, Is.All.EqualTo("MCU0005"));
+        Assert.That(identifiers, Is.EquivalentTo(new[] { "Foo", "\"tory\"" }));
+        Assert.That(run.GeneratedTrees, Is.Empty);
+    }
+
+    [Test]
+    public void GenericRootWithoutCasesGeneratesNothing()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Empty<T>;
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(output.GetDiagnostics());
+        Assert.That(run.Diagnostics, Is.Empty);
+        Assert.That(run.GeneratedTrees, Is.Empty);
+    }
+
+    [Test]
+    public void GenericPartialBranchUsesConstraintsDeclaredInAnotherFile()
+    {
+        const string source =
+            """
+            #nullable enable
+            using Macaron.Union;
+
+            [ClosedUnion(FactorySuffix = "Cases")]
+            public partial record Root<T>
+            {
+                partial record Branch<U>;
+            }
+
+            public static class Consumer
+            {
+                public static string Run()
+                {
+                    Root<string> root = RootCases<string>.Branch<string>.Item("abc");
+
+                    return root.Match<string, string>(branch => branch.Match(item => item.Value));
+                }
+            }
+            """;
+
+        const string additionalSource =
+            """
+            #nullable enable
+            using Constraint = System.IComparable<string>;
+
+            public partial record Root<T> where T : class
+            {
+                partial record Branch<U> where U : T, Constraint
+                {
+                    partial record Item(U Value);
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source, additionalSource);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo("abc"));
+    }
+
+    [Test]
+    public void DispatchTypeParametersAvoidCallbackAndLocalNames()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root
+            {
+                partial record Branch<branch, state, caseValue>
+                {
+                    partial record Item(branch First, state Second, caseValue Third);
+                }
+            }
+
+            public static class Consumer
+            {
+                public static int Run()
+                {
+                    Root root = RootFactory.Branch<int, int, int>.Item(1, 2, 3);
+
+                    return root.Match<int, int, int, int, int>(
+                        4,
+                        branch: (branch, state) => branch.Match(item => item.First + item.Second + item.Third + state)
+                    );
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo(10));
+    }
+
+    [TestCase("T")]
+    [TestCase("U")]
+    public void ShadowingAnEnclosingTypeParameterReportsTheInnerParameter(string name)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root<T>
+            {
+                partial record Middle<U>
+                {
+                    partial record Branch<V, {{name}}>
+                    {
+                        partial record Leaf;
+                    }
+                }
+            }
+            """;
+
+        var (run, _) = Generate(source);
+
+        var diagnostic = run.Diagnostics.Single();
+        var location = diagnostic.Location;
+        var innerParameter = source.IndexOf($"Branch<V, {name}>", StringComparison.Ordinal) + "Branch<V, ".Length;
+
+        Assert.That(diagnostic.Id, Is.EqualTo("MCU0011"));
+        Assert.That(diagnostic.Severity, Is.EqualTo(DiagnosticSeverity.Error));
+        Assert.That(GetSourceTextAt(location), Is.EqualTo(name));
+        Assert.That(location.SourceSpan.Start, Is.EqualTo(innerParameter));
+        Assert.That(run.GeneratedTrees, Is.Empty);
     }
 
     [Test]

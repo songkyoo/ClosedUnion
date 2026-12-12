@@ -168,10 +168,12 @@ internal static class ClosedUnionAnalyzer
             : containingNamespace.ToDisplayString(NamespaceFormat);
         var factorySimpleName = SyntaxFactory.ParseToken(factoryIdentifier).ValueText;
         var factoryQualifiedName = namespaceName is null ? factorySimpleName : $"{namespaceName}.{factorySimpleName}";
+        var typeArgumentList = root.Arity == 0 ? "" : $"<{new string(',', root.Arity - 1)}>";
+        var metadataName = root.Arity == 0 ? factorySimpleName : $"{factorySimpleName}`{root.Arity}";
         var factory = new FactoryName(
             NamespaceName: namespaceName,
             Identifier: factoryIdentifier,
-            QualifiedName: factoryQualifiedName,
+            QualifiedName: factoryQualifiedName + typeArgumentList,
             NameLocation: factoryNameLocation
         );
 
@@ -180,8 +182,8 @@ internal static class ClosedUnionAnalyzer
         var existingMember = compilationNamespace.GetMembers(factorySimpleName).FirstOrDefault(member =>
         {
             return member is INamespaceSymbol
-                || member is INamedTypeSymbol { Arity: 0 } existingType
-                && existingType.MetadataName == factorySimpleName
+                || member is INamedTypeSymbol existingType
+                && existingType.MetadataName == metadataName
                 && compilation.IsSymbolAccessibleWithin(existingType, compilation.Assembly);
         });
 
@@ -214,13 +216,6 @@ internal static class ClosedUnionAnalyzer
             {
                 diagnostics.Add(CreateMissingPartial(declaration.Identifier.GetLocation(), type.Name));
             }
-        }
-
-        var declaresTypeParameters = type.Arity != 0;
-
-        if (declaresTypeParameters)
-        {
-            diagnostics.Add(CreateUnsupportedGenericRecord(type.Locations[0], type.Name));
         }
 
         var fileLocalDeclaration = declarations.FirstOrDefault(declaration =>
@@ -265,6 +260,7 @@ internal static class ClosedUnionAnalyzer
 
         if (caseTypes.Length > 0)
         {
+            ReportShadowedTypeParameters(type, diagnostics);
             ReportReservedDispatchNames(type, diagnostics);
             ReportConflictingCallbackParameterNames(type, caseTypes, diagnostics);
         }
@@ -288,7 +284,13 @@ internal static class ClosedUnionAnalyzer
             diagnostics.Add(CreateInaccessibleCase(accessibilityDeclaration.Identifier.GetLocation(), type.Name));
         }
 
-        if (declaresTypeParameters || hasUnsupportedCase)
+        if (isCase && caseTypes.Length == 0 && type.Arity != 0)
+        {
+            diagnostics.Add(CreateGenericLeaf(type.Locations[0], type.Name));
+            return null;
+        }
+
+        if (hasUnsupportedCase)
         {
             return null;
         }
@@ -304,11 +306,38 @@ internal static class ClosedUnionAnalyzer
         return new UnionRecord(
             Name: type.Name,
             QualifiedName: type.ToDisplayString(FullyQualifiedFormat),
+            TypeParameters: TypeParameterList.Create(type.TypeParameters),
+            Dispatch: caseTypes.Length == 0 ? null : DispatchSignature.Create(type, caseTypes),
             AddAccessibilityModifier: addsAccessibilityModifier,
             IsPublic: isPublic,
             Cases: cases.ToImmutable(),
             Parameters: parameters
         );
+    }
+
+    private static void ReportShadowedTypeParameters(
+        INamedTypeSymbol branch,
+        ImmutableArray<Diagnostic>.Builder diagnostics
+    )
+    {
+        // partial 선언은 타입 매개변수 이름을 바꿀 수 없어 기반 타입에 바깥 매개변수를 적을 수 없다.
+        foreach (var parameter in branch.TypeParameters)
+        {
+            for (var outer = branch.ContainingType; outer is not null; outer = outer.ContainingType)
+            {
+                if (outer.TypeParameters.Any(candidate => candidate.Name == parameter.Name))
+                {
+                    diagnostics.Add(CreateShadowedTypeParameter(
+                        location: parameter.Locations[0],
+                        parameterName: parameter.Name,
+                        branchName: branch.Name,
+                        enclosingRecordName: outer.Name
+                    ));
+
+                    break;
+                }
+            }
+        }
     }
 
     private static void ReportReservedDispatchNames(

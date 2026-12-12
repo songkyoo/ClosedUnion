@@ -1,7 +1,7 @@
-using System.Collections.Immutable;
 using System.Text;
 
 using static Macaron.Union.ClosedUnionGeneratedNames;
+using static Macaron.Union.DispatchSignature;
 
 namespace Macaron.Union;
 
@@ -9,13 +9,6 @@ internal sealed class ClosedUnionSourceWriter
 {
     #region Constants
     private const string UnexpectedCase = "throw new global::System.InvalidOperationException(\"Unexpected closed union case.\")";
-    #endregion
-
-    #region Types
-    private sealed record DispatchCase(
-        string TypeName,
-        string CallbackParameterName
-    );
     #endregion
 
     #region Fields
@@ -53,22 +46,24 @@ internal sealed class ClosedUnionSourceWriter
 
     private void WriteRecord(UnionRecord record, string? parentType)
     {
-        var isLeaf = record.Cases.IsEmpty;
+        var dispatch = record.Dispatch;
         var accessibility = record.IsPublic ? "public" : "internal";
         var accessibilityModifier = record.AddAccessibilityModifier ? $"{accessibility} " : "";
-        var modifier = isLeaf ? "sealed" : "abstract";
+        var modifier = dispatch is null ? "sealed" : "abstract";
         var baseList = parentType is null ? "" : $" : {parentType}";
-        var declaration = $"{accessibilityModifier}{modifier} partial record {record.Identifier}{baseList}";
+        var name = record.Identifier + record.TypeParameters.Format();
+        var declaration = $"{accessibilityModifier}{modifier} partial record {name}{baseList}";
 
-        if (isLeaf)
+        if (dispatch is null)
         {
             WriteLine($"{declaration};");
             return;
         }
 
         WriteLine(declaration);
+        WriteConstraints(record.TypeParameters);
         OpenBlock();
-        WriteDispatchMethods(record.Cases);
+        WriteDispatchMethods(record, dispatch);
 
         foreach (var unionCase in record.Cases)
         {
@@ -83,7 +78,8 @@ internal sealed class ClosedUnionSourceWriter
     {
         var accessibility = record.IsPublic ? "public" : "internal";
 
-        WriteLine($"{accessibility} static class {identifier}");
+        WriteLine($"{accessibility} static class {identifier}{record.TypeParameters.Format()}");
+        WriteConstraints(record.TypeParameters);
         OpenBlock();
 
         for (var i = 0; i < record.Cases.Length; i++)
@@ -127,52 +123,47 @@ internal sealed class ClosedUnionSourceWriter
         WriteLine($") => new {unionCase.QualifiedName}({arguments});");
     }
 
-    private void WriteDispatchMethods(ImmutableArray<UnionRecord> cases)
+    private void WriteConstraints(TypeParameterList parameters)
     {
-        var accessibility = cases.All(unionCase => unionCase.IsPublic) ? "public" : "internal";
+        IncreaseIndent();
 
-        var dispatchCases = cases
-            .Select(unionCase =>
-            {
-                var parameterName = GetCamelCaseName(unionCase.Name);
-
-                return new DispatchCase(
-                    TypeName: unionCase.QualifiedName,
-                    CallbackParameterName: UnionRecord.EscapeIdentifier(parameterName)
-                );
-            })
-            .ToArray();
-
-        var caseValueName = "caseValue";
-
-        while (dispatchCases.Any(unionCase => unionCase.CallbackParameterName == caseValueName))
+        foreach (var clause in parameters.Constraints)
         {
-            caseValueName += "_";
+            WriteLine(clause);
         }
 
-        WriteSwitch(accessibility, dispatchCases, caseValueName, stateType: null);
-        WriteLine();
-        WriteSwitch(accessibility, dispatchCases, caseValueName, stateType: "TState");
-        WriteLine();
-        WriteMatch(accessibility, dispatchCases, caseValueName, stateType: null);
-        WriteLine();
-        WriteMatch(accessibility, dispatchCases, caseValueName, stateType: "TState");
+        DecreaseIndent();
     }
 
-    private void WriteSwitch(string accessibility, DispatchCase[] cases, string caseValueName, string? stateType)
+    private void WriteDispatchMethods(UnionRecord record, DispatchSignature signature)
     {
-        var typeParameters = stateType is null ? "" : $"<{stateType}>";
+        var accessibility = record.Cases.All(unionCase => unionCase.IsPublic) ? "public" : "internal";
+
+        WriteSwitch(accessibility, signature, stateType: null);
+        WriteLine();
+        WriteSwitch(accessibility, signature, signature.StateType);
+        WriteLine();
+        WriteMatch(accessibility, signature, stateType: null);
+        WriteLine();
+        WriteMatch(accessibility, signature, signature.StateType);
+    }
+
+    private void WriteSwitch(string accessibility, DispatchSignature signature, string? stateType)
+    {
+        var typeParameters = signature.TypeParameters.Format(stateType);
+        var caseValueName = signature.CaseValueName;
 
         WriteLine($"{accessibility} void {SwitchMethodName}{typeParameters}(");
-        WriteDispatchParameters(cases, delegateType: "Action", stateType: stateType, resultType: null);
+        WriteDispatchParameters(signature.Cases, delegateType: "Action", stateType, resultType: null);
         WriteLine(")");
+        WriteConstraints(signature.TypeParameters);
         OpenBlock();
         WriteLine("switch (this)");
         OpenBlock();
 
         var arguments = stateType is null ? caseValueName : $"{caseValueName}, {StateParameterName}";
 
-        foreach (var unionCase in cases)
+        foreach (var unionCase in signature.Cases)
         {
             WriteLine($"case {unionCase.TypeName} {caseValueName}:");
             IncreaseIndent();
@@ -189,20 +180,23 @@ internal sealed class ClosedUnionSourceWriter
         CloseBlock();
     }
 
-    private void WriteMatch(string accessibility, DispatchCase[] cases, string caseValueName, string? stateType)
+    private void WriteMatch(string accessibility, DispatchSignature signature, string? stateType)
     {
-        var typeParameters = stateType is null ? "TResult" : $"{stateType}, TResult";
+        var resultType = signature.ResultType;
+        var typeParameters = signature.TypeParameters.Format(stateType, resultType);
+        var caseValueName = signature.CaseValueName;
 
-        WriteLine($"{accessibility} TResult {MatchMethodName}<{typeParameters}>(");
-        WriteDispatchParameters(cases, delegateType: "Func", stateType: stateType, resultType: "TResult");
+        WriteLine($"{accessibility} {resultType} {MatchMethodName}{typeParameters}(");
+        WriteDispatchParameters(signature.Cases, delegateType: "Func", stateType, resultType);
         WriteLine(")");
+        WriteConstraints(signature.TypeParameters);
         OpenBlock();
         WriteLine("return this switch");
         OpenBlock();
 
         var arguments = stateType is null ? caseValueName : $"{caseValueName}, {StateParameterName}";
 
-        foreach (var unionCase in cases)
+        foreach (var unionCase in signature.Cases)
         {
             WriteLine($"{unionCase.TypeName} {caseValueName} => {unionCase.CallbackParameterName}({arguments}),");
         }

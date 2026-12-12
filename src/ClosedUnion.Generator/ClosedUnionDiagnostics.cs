@@ -13,10 +13,10 @@ internal static class ClosedUnionDiagnostics
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true
     );
-    private static readonly DiagnosticDescriptor MustBeNonGeneric = new(
+    private static readonly DiagnosticDescriptor LeafMustBeNonGeneric = new(
         id: "MCU0002",
-        title: "Closed union record must be non-generic",
-        messageFormat: "Closed union record '{0}' must not declare type parameters.",
+        title: "Closed union leaf must be non-generic",
+        messageFormat: "Closed union leaf '{0}' must not declare type parameters.",
         category: "Usage",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true
@@ -85,6 +85,14 @@ internal static class ClosedUnionDiagnostics
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true
     );
+    private static readonly DiagnosticDescriptor ShadowedTypeParameter = new(
+        id: "MCU0011",
+        title: "Closed union branch hides an enclosing type parameter",
+        messageFormat: "Type parameter '{0}' of branch '{1}' hides a type parameter of enclosing record '{2}'.",
+        category: "Usage",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true
+    );
     #endregion
 
     #region Methods
@@ -93,9 +101,9 @@ internal static class ClosedUnionDiagnostics
         return Diagnostic.Create(MustBePartial, location, recordName);
     }
 
-    public static Diagnostic CreateUnsupportedGenericRecord(Location location, string recordName)
+    public static Diagnostic CreateGenericLeaf(Location location, string recordName)
     {
-        return Diagnostic.Create(MustBeNonGeneric, location, recordName);
+        return Diagnostic.Create(LeafMustBeNonGeneric, location, recordName);
     }
 
     public static Diagnostic CreateReservedDispatchName(Location location, string reservedName, string recordName)
@@ -166,6 +174,16 @@ internal static class ClosedUnionDiagnostics
     )
     {
         return Diagnostic.Create(ConflictingFactoryParameterName, location, originalName, caseName, parameterName);
+    }
+
+    public static Diagnostic CreateShadowedTypeParameter(
+        Location location,
+        string parameterName,
+        string branchName,
+        string enclosingRecordName
+    )
+    {
+        return Diagnostic.Create(ShadowedTypeParameter, location, parameterName, branchName, enclosingRecordName);
     }
 
     private static Diagnostic CreateFactoryNameConflict(FactoryName factory, string conflictingDeclaration)

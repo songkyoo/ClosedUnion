@@ -8,6 +8,8 @@ namespace Macaron.Union;
 internal sealed record UnionRecord(
     string Name,
     string QualifiedName,
+    TypeParameterList TypeParameters,
+    DispatchSignature? Dispatch,
     bool AddAccessibilityModifier,
     bool IsPublic,
     ImmutableArray<UnionRecord> Cases,
