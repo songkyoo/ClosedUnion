@@ -630,6 +630,485 @@ public sealed class ClosedUnionGeneratorTests
         }
     }
 
+    [TestCase("partial record None;")]
+    [TestCase("partial record None();")]
+    [TestCase("partial record None { public int Value => 1; }")]
+    [TestCase("partial record None { public int GetValue() => 1; }")]
+    [TestCase("partial record None { public static int Count { get; set; } }")]
+    [TestCase("partial record None() { public None(int value = 0) : this() {} }")]
+    public void EmptyCaseFactoryReusesInstanceByDefault(string declaration)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Option
+            {
+                {{declaration}}
+            }
+
+            public static class Consumer
+            {
+                public static bool Run() => ReferenceEquals(OptionFactory.None(), OptionFactory.None());
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.True);
+    }
+
+    [Test]
+    public void CachedFactoryLeavesNewAndWithIndependent()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion(CacheEmptyCases = true)]
+            partial record Option
+            {
+                partial record None;
+                partial record __NoneCache;
+            }
+
+            public static class Consumer
+            {
+                public static object[] Run()
+                {
+                    var none = OptionFactory.None();
+
+                    return new object[]
+                    {
+                        none,
+                        OptionFactory.None(),
+                        new Option.None(),
+                        none with {},
+                        OptionFactory.__NoneCache(),
+                        OptionFactory.__NoneCache(),
+                    };
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        var values = (object[])Run(output, "Consumer")!;
+
+        Assert.That(values[1], Is.SameAs(values[0]));
+        Assert.That(values[2], Is.Not.SameAs(values[0]));
+        Assert.That(values[3], Is.Not.SameAs(values[0]));
+        Assert.That(values[4], Is.Not.SameAs(values[0]));
+        Assert.That(values[5], Is.SameAs(values[4]));
+    }
+
+    [TestCase("T")]
+    [TestCase("__EmptyCache")]
+    [TestCase("Instance")]
+    public void EachClosedGenericFactoryCachesItsOwnEmptyCases(string typeParameter)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root<{{typeParameter}}>
+            {
+                partial record Branch<U>
+                {
+                    partial record Empty();
+                }
+            }
+
+            public static class Consumer
+            {
+                public static object[] Run()
+                {
+                    return new object[]
+                    {
+                        RootFactory<int>.Branch<string>.Empty(),
+                        RootFactory<int>.Branch<string>.Empty(),
+                        RootFactory<long>.Branch<string>.Empty(),
+                        RootFactory<int>.Branch<object>.Empty(),
+                    };
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        var values = (object[])Run(output, "Consumer")!;
+
+        Assert.That(values[1], Is.SameAs(values[0]));
+        Assert.That(values[2], Is.Not.SameAs(values[0]));
+        Assert.That(values[3], Is.Not.SameAs(values[0]));
+    }
+
+    [Test]
+    public void DisablingCacheAppliesToAllBranchesOfTheUnion()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion(CacheEmptyCases = false, FactorySuffix = "Cases")]
+            partial record Option<T>
+            {
+                partial record None;
+
+                partial record Branch
+                {
+                    partial record Empty;
+                }
+            }
+
+            public static class Consumer
+            {
+                public static object[] Run()
+                {
+                    return new object[]
+                    {
+                        OptionCases<int>.None(),
+                        OptionCases<int>.None(),
+                        OptionCases<int>.Branch.Empty(),
+                        OptionCases<int>.Branch.Empty(),
+                    };
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        var values = (object[])Run(output, "Consumer")!;
+
+        Assert.That(values[1], Is.Not.SameAs(values[0]));
+        Assert.That(values[3], Is.Not.SameAs(values[2]));
+    }
+
+    [TestCase("partial record Item(int Value = 42);")]
+    [TestCase("partial record Item { private int _value; }")]
+    [TestCase("partial record Item { public int Value { get; init; } }")]
+    [TestCase("partial record Item { public event System.Action Changed; }")]
+    public void CaseWithInstanceStorageIsCreatedOnEachCall(string declaration)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Option
+            {
+                {{declaration}}
+            }
+
+            public static class Consumer
+            {
+                public static bool Run() => ReferenceEquals(OptionFactory.Item(), OptionFactory.Item());
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.False);
+    }
+
+    [TestCase("public int Value { get; set; }", "", "")]
+    [TestCase("", "private int _value;", "")]
+    [TestCase("", "", "public event System.Action Changed;")]
+    public void InstanceStorageInAnyPartialDeclarationPreventsCaching(
+        string rootMember,
+        string branchMember,
+        string leafMember
+    )
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root
+            {
+                partial record Branch
+                {
+                    partial record Leaf;
+                }
+            }
+
+            public static class Consumer
+            {
+                public static bool Run() => ReferenceEquals(RootFactory.Branch.Leaf(), RootFactory.Branch.Leaf());
+            }
+            """;
+
+        var additionalSource =
+            $$"""
+            partial record Root
+            {
+                {{rootMember}}
+
+                partial record Branch
+                {
+                    {{branchMember}}
+
+                    partial record Leaf
+                    {
+                        {{leafMember}}
+                    }
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source, additionalSource);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.False);
+    }
+
+    [TestCase("public None()")]
+    [TestCase("public None(int value = 0)")]
+    [TestCase("public None(params int[] values)")]
+    public void FactoryRunsUserConstructorOnEveryCall(string constructor)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Option
+            {
+                partial record None
+                {
+                    public static int Count;
+
+                    {{constructor}} => Count++;
+                }
+            }
+
+            public static class Consumer
+            {
+                public static int Run()
+                {
+                    OptionFactory.None();
+                    OptionFactory.None();
+
+                    return Option.None.Count;
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.EqualTo(2));
+    }
+
+    [Test]
+    public void PassingBaseArgumentsOnlyDisablesCachingForThatConstructorPath()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root()
+            {
+                public static int Count;
+
+                protected Root(int value) : this() => Count += value;
+
+                partial record Empty() : Root();
+                partial record Custom() : Root(1);
+            }
+
+            public static class Consumer
+            {
+                public static object[] Run()
+                {
+                    var first = RootFactory.Custom();
+                    var second = RootFactory.Custom();
+
+                    return new object[] { first, second, RootFactory.Empty(), RootFactory.Empty(), Root.Count };
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        var values = (object[])Run(output, "Consumer")!;
+
+        Assert.That(values[1], Is.Not.SameAs(values[0]));
+        Assert.That(values[3], Is.SameAs(values[2]));
+        Assert.That(values[4], Is.EqualTo(2));
+    }
+
+    [TestCase("private int _value;")]
+    [TestCase("protected Base() {}")]
+    [TestCase("protected Base(int value = 1) {}")]
+    public void StorageOrUserConstructorAboveTheUnionRootPreventsCaching(string member)
+    {
+        var source =
+            $$"""
+            using Macaron.Union;
+
+            abstract record Base
+            {
+                {{member}}
+            }
+
+            abstract record Intermediate : Base;
+
+            [ClosedUnion]
+            partial record Root : Intermediate
+            {
+                partial record Empty;
+            }
+
+            public static class Consumer
+            {
+                public static bool Run() => ReferenceEquals(RootFactory.Empty(), RootFactory.Empty());
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.False);
+    }
+
+    [Test]
+    public void StatelessBaseAndUnusedConstructorOverloadAllowCaching()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            abstract record Base()
+            {
+                protected Base(int value) : this() {}
+
+                public int GetValue() => 42;
+            }
+
+            [ClosedUnion]
+            partial record Root<T> : Base
+            {
+                partial record Branch
+                {
+                    partial record Empty;
+                }
+            }
+
+            public static class Consumer
+            {
+                public static bool Run()
+                {
+                    var first = RootFactory<int>.Branch.Empty();
+                    var second = RootFactory<int>.Branch.Empty();
+
+                    return ReferenceEquals(first, second);
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.True);
+    }
+
+    [Test]
+    public void UserConstructorOnBranchRunsForEveryLeafCreation()
+    {
+        const string source =
+            """
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root
+            {
+                partial record Branch
+                {
+                    public static int Count;
+
+                    protected Branch() => Count++;
+
+                    partial record Empty;
+                }
+
+                partial record Other;
+            }
+
+            public static class Consumer
+            {
+                public static object[] Run()
+                {
+                    RootFactory.Branch.Empty();
+                    RootFactory.Branch.Empty();
+
+                    return new object[] { Root.Branch.Count, RootFactory.Other(), RootFactory.Other() };
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        var values = (object[])Run(output, "Consumer")!;
+
+        Assert.That(values[0], Is.EqualTo(2));
+        Assert.That(values[1], Is.SameAs(values[2]));
+    }
+
+    [Test]
+    public void FailingTypeInitializerDoesNotPreventCachingAnotherCase()
+    {
+        const string source =
+            """
+            using System;
+            using Macaron.Union;
+
+            [ClosedUnion]
+            partial record Root
+            {
+                partial record Broken
+                {
+                    static Broken() => throw new InvalidOperationException();
+                }
+
+                partial record Empty;
+            }
+
+            public static class Consumer
+            {
+                public static bool Run()
+                {
+                    try
+                    {
+                        RootFactory.Broken();
+                    }
+                    catch (TypeInitializationException)
+                    {
+                        return ReferenceEquals(RootFactory.Empty(), RootFactory.Empty());
+                    }
+
+                    return false;
+                }
+            }
+            """;
+
+        var (run, output) = Generate(source);
+
+        AssertNoErrors(run.Diagnostics);
+        Assert.That(Run(output, "Consumer"), Is.True);
+    }
+
     [Test]
     public void GenericRootAndBranchesDispatchOneLevelAtATime()
     {

@@ -13,6 +13,7 @@ internal sealed record UnionRecord(
     bool AddAccessibilityModifier,
     bool IsPublic,
     ImmutableArray<UnionRecord> Cases,
+    bool CacheInstance,
     ImmutableArray<FactoryParameter> Parameters
 )
 {

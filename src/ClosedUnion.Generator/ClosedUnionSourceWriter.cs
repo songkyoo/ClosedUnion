@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 
 using static Macaron.Union.ClosedUnionGeneratedNames;
@@ -34,7 +35,7 @@ internal sealed class ClosedUnionSourceWriter
 
         WriteRecord(model.Root, parentType: null);
         WriteLine();
-        WriteFactory(factory.Identifier, model.Root);
+        WriteFactory(factory.Identifier, model.Root, ImmutableArray<string>.Empty);
 
         if (namespaceName is not null)
         {
@@ -74,13 +75,24 @@ internal sealed class ClosedUnionSourceWriter
         CloseBlock();
     }
 
-    private void WriteFactory(string identifier, UnionRecord record)
+    private void WriteFactory(
+        string identifier,
+        UnionRecord record,
+        ImmutableArray<string> enclosingTypeParameters
+    )
     {
         var accessibility = record.IsPublic ? "public" : "internal";
 
         WriteLine($"{accessibility} static class {identifier}{record.TypeParameters.Format()}");
         WriteConstraints(record.TypeParameters);
         OpenBlock();
+
+        var typeParameters = enclosingTypeParameters.AddRange(record.TypeParameters.Identifiers);
+        var memberNames = new HashSet<string>(typeParameters, StringComparer.Ordinal)
+        {
+            identifier,
+        };
+        memberNames.UnionWith(record.Cases.Select(item => item.Name));
 
         for (var i = 0; i < record.Cases.Length; i++)
         {
@@ -93,21 +105,41 @@ internal sealed class ClosedUnionSourceWriter
 
             if (unionCase.Cases.IsEmpty)
             {
-                WriteFactoryMethod(unionCase);
+                WriteFactoryMethod(unionCase, memberNames);
             }
             else
             {
-                WriteFactory(unionCase.Identifier, unionCase);
+                WriteFactory(unionCase.Identifier, unionCase, typeParameters);
             }
         }
 
         CloseBlock();
     }
 
-    private void WriteFactoryMethod(UnionRecord unionCase)
+    private void WriteFactoryMethod(UnionRecord unionCase, HashSet<string> memberNames)
     {
         var accessibility = unionCase.IsPublic ? "public" : "internal";
         var declaration = $"{accessibility} static {unionCase.QualifiedName} {unionCase.Identifier}";
+
+        if (unionCase.CacheInstance)
+        {
+            var cacheName = $"__{unionCase.Name}Cache";
+
+            while (!memberNames.Add(cacheName))
+            {
+                cacheName += "_";
+            }
+
+            // 한 케이스의 정적 초기화 실패가 다른 케이스의 생성을 막지 않도록 분리한다.
+            WriteLine($"private static class {cacheName}");
+            OpenBlock();
+            WriteLine($"internal static readonly {unionCase.QualifiedName} Instance = new {unionCase.QualifiedName}();");
+            CloseBlock();
+            WriteLine();
+            WriteLine($"{declaration}() => {cacheName}.Instance;");
+            return;
+        }
+
         var parameters = unionCase.Parameters.Select(parameter => parameter.Declaration);
         var arguments = string.Join(", ", unionCase.Parameters.Select(parameter => parameter.Argument));
 

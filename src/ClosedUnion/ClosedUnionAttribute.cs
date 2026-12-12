@@ -7,4 +7,6 @@ namespace Macaron.Union;
 public sealed class ClosedUnionAttribute : Attribute
 {
     public string? FactorySuffix { get; set; }
+
+    public bool CacheEmptyCases { get; set; } = true;
 }

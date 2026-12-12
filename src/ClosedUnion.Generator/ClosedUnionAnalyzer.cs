@@ -78,7 +78,13 @@ internal static class ClosedUnionAnalyzer
 
         var compilation = context.SemanticModel.Compilation;
         var diagnostics = ImmutableArray.CreateBuilder<Diagnostic>();
-        var union = AnalyzeRecord(root, compilation, diagnostics, cancellationToken);
+        var union = AnalyzeRecord(
+            root,
+            compilation,
+            diagnostics,
+            canCache: EmptyCaseCache.IsEnabled(attribute),
+            cancellationToken
+        );
 
         if (diagnostics.Count > 0)
         {
@@ -201,6 +207,7 @@ internal static class ClosedUnionAnalyzer
         INamedTypeSymbol type,
         Compilation compilation,
         ImmutableArray<Diagnostic>.Builder diagnostics,
+        bool canCache,
         CancellationToken cancellationToken
     )
     {
@@ -233,6 +240,7 @@ internal static class ClosedUnionAnalyzer
             return null;
         }
 
+        var canCacheSubtree = canCache && EmptyCaseCache.AllowsCaching(type, declarations, cancellationToken);
         var caseTypes = type
             .GetTypeMembers()
             .Where(static nestedType => nestedType is
@@ -246,7 +254,13 @@ internal static class ClosedUnionAnalyzer
 
         foreach (var caseType in caseTypes)
         {
-            var unionCase = AnalyzeRecord(caseType, compilation, diagnostics, cancellationToken);
+            var unionCase = AnalyzeRecord(
+                caseType,
+                compilation,
+                diagnostics,
+                canCacheSubtree,
+                cancellationToken
+            );
 
             if (unionCase is null)
             {
@@ -311,6 +325,7 @@ internal static class ClosedUnionAnalyzer
             AddAccessibilityModifier: addsAccessibilityModifier,
             IsPublic: isPublic,
             Cases: cases.ToImmutable(),
+            CacheInstance: canCacheSubtree && isCase && cases.Count == 0 && parameters.IsEmpty,
             Parameters: parameters
         );
     }
